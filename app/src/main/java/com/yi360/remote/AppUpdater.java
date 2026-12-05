@@ -1,7 +1,6 @@
 package com.yi360.remote;
 
 import android.app.Activity;
-import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.net.Uri;
@@ -13,6 +12,7 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import androidx.core.content.FileProvider;
+import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -38,6 +38,10 @@ public final class AppUpdater {
     private AppUpdater() {}
 
     public static void checkForUpdate(Activity activity, TextView status) {
+        if (BuildConfig.DEBUG) {
+            status.setText("This test build is updated by installing a new test APK.");
+            return;
+        }
         status.setText("Checking GitHub Releases for updates...");
         POOL.execute(() -> {
             try {
@@ -49,8 +53,9 @@ public final class AppUpdater {
                 int installed = com.yi360.remote.BuildConfig.VERSION_CODE;
                 if (newest <= installed) {
                     UI.post(() -> {
+                        if (activity.isFinishing() || activity.isDestroyed()) return;
                         status.setText("You're up to date (build " + installed + ").");
-                        new AlertDialog.Builder(activity)
+                        new MaterialAlertDialogBuilder(activity)
                             .setTitle("No update available")
                             .setMessage("Installed build: " + installed + "\nLatest release: " + tag)
                             .setPositiveButton("OK", null).show();
@@ -79,8 +84,9 @@ public final class AppUpdater {
                 String digest = apk.optString("digest", "");
                 final String downloadUrl = url;
                 UI.post(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
                     status.setText("New release available: " + tag);
-                    new AlertDialog.Builder(activity)
+                    new MaterialAlertDialogBuilder(activity)
                         .setTitle("Update available")
                         .setMessage("Installed: " + com.yi360.remote.BuildConfig.VERSION_NAME
                             + "\nAvailable: " + tag
@@ -93,8 +99,9 @@ public final class AppUpdater {
                 });
             } catch (Exception e) {
                 UI.post(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
                     status.setText("Update check failed: " + e.getMessage());
-                    new AlertDialog.Builder(activity)
+                    new MaterialAlertDialogBuilder(activity)
                         .setTitle("Internet required")
                         .setMessage("Updates are hosted on GitHub. Disconnect from the YI camera Wi-Fi and connect to internet Wi-Fi or cellular data, then try again.\n\n"
                             + e.getMessage())
@@ -170,6 +177,7 @@ public final class AppUpdater {
                     conn.disconnect();
                 }
                 UI.post(() -> {
+                    if (activity.isFinishing() || activity.isDestroyed()) return;
                     status.setText("Update downloaded. Approve installation in Android.");
                     install(activity, output);
                 });
@@ -183,7 +191,7 @@ public final class AppUpdater {
     private static void install(Activity activity, File apk) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
                 && !activity.getPackageManager().canRequestPackageInstalls()) {
-            new AlertDialog.Builder(activity)
+            new MaterialAlertDialogBuilder(activity)
                 .setTitle("Allow this app to install updates")
                 .setMessage("Android requires permission to install APK updates. Tap Settings, allow installations from YI 360 Remote, then return and tap Check for app updates again.")
                 .setNegativeButton("Cancel", null)

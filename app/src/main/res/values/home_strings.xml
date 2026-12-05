@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="home_title">YI 360 Remote</string>
+    <string name="home_gallery">Gallery</string>
+    <string name="home_settings">Settings</string>
+    <string name="home_connecting">Checking camera…</string>
+    <string name="home_wifi">Camera Wi-Fi</string>
+    <string name="home_viewfinder_off">Preview is off</string>
+    <string name="home_start_preview">Start preview</string>
+    <string name="home_stop_preview">Stop preview</string>
+    <string name="home_flat">Flat view</string>
+    <string name="home_reset">Recenter panorama</string>
+    <string name="home_full">Enter full screen</string>
+    <string name="home_exit_full">Exit full screen</string>
+    <string name="home_photo">Photo</string>
+    <string name="home_video">Video</string>
+    <string name="home_take_photo">Take photo</string>
+    <string name="home_start_video">Start recording</string>
+    <string name="home_stop_video">Stop recording</string>
+    <string name="home_timer_off">Timer off</string>
+</resources>

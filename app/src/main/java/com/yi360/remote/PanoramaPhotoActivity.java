@@ -1,22 +1,16 @@
 package com.yi360.remote;
 
-import android.app.Activity;
-import android.content.res.ColorStateList;
-import androidx.core.view.ViewCompat;
-import androidx.core.view.WindowInsetsCompat;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
-import android.graphics.Color;
 import android.opengl.GLES20;
 import android.opengl.GLSurfaceView;
 import android.opengl.GLUtils;
 import android.os.Bundle;
+import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.ScaleGestureDetector;
-import android.widget.Button;
-import android.widget.LinearLayout;
-import android.widget.TextView;
-import android.widget.Toast;
+import android.widget.FrameLayout;
+import androidx.core.view.ViewCompat;
 
 import java.io.InputStream;
 import java.net.HttpURLConnection;
@@ -30,55 +24,36 @@ import javax.microedition.khronos.egl.EGLConfig;
 import javax.microedition.khronos.opengles.GL10;
 
 /** Perspective-projected touch panorama from an equirectangular 360 JPEG. */
-public class PanoramaPhotoActivity extends Activity {
+public class PanoramaPhotoActivity extends PanoramaReaderActivity {
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private PanoView viewer;
-    private TextView status;
-    private String cameraUrl;
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
-        cameraUrl = getIntent().getStringExtra("camera_url");
-        if (cameraUrl == null) { finish(); return; }
-        LinearLayout column = new LinearLayout(this); column.setOrientation(LinearLayout.VERTICAL);
-        column.setBackgroundColor(0xff101820); setContentView(column);
-        ViewCompat.setOnApplyWindowInsetsListener(column, (v, insets) -> {
-            int safe = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom;
-            column.setPadding(12, 8, 12, safe + 20);
-            return insets;
-        }); ViewCompat.requestApplyInsets(column);
-        status = new TextView(this); status.setTextColor(Color.WHITE); status.setTextSize(14);
-        status.setPadding(12, 12, 12, 12); status.setText("Loading 360 photo..."); column.addView(status);
-        viewer = new PanoView(); column.addView(viewer, new LinearLayout.LayoutParams(-1, 0, 1));
-        LinearLayout actions = new LinearLayout(this); actions.setOrientation(LinearLayout.HORIZONTAL);
-        column.addView(actions);
-        Button reset = styled("↺ Reset", 0xff2e4559);
-        actions.addView(reset, new LinearLayout.LayoutParams(0, dp(60), 1)); reset.setOnClickListener(v -> viewer.reset());
-        Button download = styled("↓ Save to Gallery", 0xff087b91);
-        actions.addView(download, new LinearLayout.LayoutParams(0, dp(60), 1));
-        download.setOnClickListener(v -> worker.execute(() -> {
-            try {
-                boolean saved = MediaTransfer.save(this, cameraUrl, null);
-                runOnUiThread(() -> Toast.makeText(this, saved ? "Photo saved in DCIM/Yi360" : "Photo already downloaded", Toast.LENGTH_LONG).show());
-            } catch (Exception ex) { runOnUiThread(() -> Toast.makeText(this, "Save error: " + ex.getMessage(), Toast.LENGTH_LONG).show()); }
-        }));
-        Button back = styled("← Back to gallery", 0xff2e4559); column.addView(back, new LinearLayout.LayoutParams(-1, dp(60))); back.setOnClickListener(v -> finish());
+        if (!buildReader(state)) return;
+        viewer = new PanoView();
+        canvas.addView(viewer, 0, new FrameLayout.LayoutParams(-1, -1));
+        action("Reset view", 0, viewer::reset);
+        loadMedia();
+    }
+    @Override protected void loadMedia() {
+        loading("Loading photo…");
         worker.execute(() -> {
             try {
-                MediaTransfer.validate(cameraUrl);
-                Bitmap b = fetchBitmap(cameraUrl);
-                if (b == null) throw new Exception("Unsupported camera image format");
+                Bitmap bitmap = fetchBitmap(cameraUrl);
+                if (bitmap == null) throw new java.io.IOException("Unsupported image format");
                 runOnUiThread(() -> {
-                    status.setText("Swipe to look around • Pinch to zoom"); viewer.setImage(b);
+                    if (isDestroyed() || isFinishing()) { bitmap.recycle(); return; }
+                    viewer.setImage(bitmap); ready();
                 });
-            } catch (Exception ex) { runOnUiThread(() -> status.setText("Could not load panorama: " + ex.getMessage())); }
+            } catch (Exception ex) {
+                runOnUiThread(() -> {
+                    if (!isDestroyed() && !isFinishing()) error("Could not load this photo. " + ex.getMessage());
+                });
+            }
         });
     }
-    private int dp(int v) { return (int)(v * getResources().getDisplayMetrics().density + 0.5f); }
-    private Button styled(String label, int color) {
-        Button b = new Button(this); b.setAllCaps(false); b.setText(label); b.setTextSize(15);
-        b.setTextColor(Color.WHITE); b.setMinHeight(52);
-        b.setBackgroundTintList(ColorStateList.valueOf(color)); return b;
-    }
+    @Override protected void onResume() { super.onResume(); if (viewer != null) viewer.onResume(); }
+    @Override protected void onPause() { if (viewer != null) viewer.onPause(); super.onPause(); }
     private Bitmap fetchBitmap(String url) throws Exception {
         HttpURLConnection conn = (HttpURLConnection)new URL(url).openConnection();
         conn.setConnectTimeout(7000); conn.setReadTimeout(15000);
@@ -93,13 +68,43 @@ public class PanoramaPhotoActivity extends Activity {
         private float lastX, lastY;
         PanoView() {
             super(PanoramaPhotoActivity.this);
+            setContentDescription("360 photo. Drag to look around or pinch to zoom.");
+            setFocusable(true);
+            accessible("Look left", () -> pan(-30, 0));
+            accessible("Look right", () -> pan(30, 0));
+            accessible("Look up", () -> pan(0, 20));
+            accessible("Look down", () -> pan(0, -20));
+            accessible("Zoom in", () -> zoom(1.25f));
+            accessible("Zoom out", () -> zoom(.8f));
             setEGLContextClientVersion(2); setRenderer(renderer); setRenderMode(RENDERMODE_WHEN_DIRTY);
             scale = new ScaleGestureDetector(PanoramaPhotoActivity.this, new ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 @Override public boolean onScale(ScaleGestureDetector detector) {
-                    renderer.fov = Math.max(32f, Math.min(95f, renderer.fov / detector.getScaleFactor()));
-                    requestRender(); return true;
+                    zoom(detector.getScaleFactor()); return true;
                 }
             });
+        }
+        private void accessible(String label, Runnable action) {
+            ViewCompat.addAccessibilityAction(this, label, (view, args) -> { action.run(); return true; });
+        }
+        private void pan(float horizontal, float vertical) {
+            renderer.yaw += horizontal;
+            renderer.pitch = Math.max(-88, Math.min(88, renderer.pitch + vertical));
+            requestRender();
+        }
+        private void zoom(float factor) {
+            renderer.fov = Math.max(32f, Math.min(95f, renderer.fov / factor));
+            requestRender();
+        }
+        @Override public boolean onKeyDown(int code, KeyEvent event) {
+            switch (code) {
+                case KeyEvent.KEYCODE_DPAD_LEFT: pan(-15, 0); return true;
+                case KeyEvent.KEYCODE_DPAD_RIGHT: pan(15, 0); return true;
+                case KeyEvent.KEYCODE_DPAD_UP: pan(0, 15); return true;
+                case KeyEvent.KEYCODE_DPAD_DOWN: pan(0, -15); return true;
+                case KeyEvent.KEYCODE_PLUS: zoom(1.25f); return true;
+                case KeyEvent.KEYCODE_MINUS: zoom(.8f); return true;
+                default: return super.onKeyDown(code, event);
+            }
         }
         void setImage(Bitmap bitmap) { renderer.bitmap = bitmap; queueEvent(() -> renderer.upload()); requestRender(); }
         void reset() { renderer.yaw = 0; renderer.pitch = 0; renderer.fov = 72; requestRender(); }
@@ -110,8 +115,7 @@ public class PanoramaPhotoActivity extends Activity {
             }
             if (event.getActionMasked() == MotionEvent.ACTION_MOVE && event.getPointerCount() == 1 && !scale.isInProgress()) {
                 float dx = event.getX() - lastX, dy = event.getY() - lastY;
-                renderer.yaw -= dx * .28f; renderer.pitch = Math.max(-88, Math.min(88, renderer.pitch + dy * .28f));
-                requestRender();
+                pan(-dx * .28f, dy * .28f);
             }
             if (event.getPointerCount() == 1) { lastX = event.getX(); lastY = event.getY(); }
             return true;
