@@ -38,6 +38,10 @@ public final class AppUpdater {
     private AppUpdater() {}
 
     public static void checkForUpdate(Activity activity, TextView status) {
+        if (BuildConfig.DEBUG) {
+            status.setText("This test build is updated by installing a new test APK.");
+            return;
+        }
         status.setText("Checking GitHub Releases for updates...");
         POOL.execute(() -> {
             try {

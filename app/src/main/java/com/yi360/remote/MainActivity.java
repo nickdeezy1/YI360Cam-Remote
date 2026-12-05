@@ -52,6 +52,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Camera home, with every command serialized so viewfinder shutdown precedes capture. */
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public class MainActivity extends Activity {
     private static final int BG = 0xff101820, PANEL = 0xff1b2938, ACCENT = 0xff4bd7e7;
     private static final int WHITE = Color.WHITE, SUBTLE = 0xffb7c5d5;
@@ -166,6 +167,7 @@ public class MainActivity extends Activity {
             (lastSdUsedPercent == null ? "--" : lastSdUsedPercent + "% used"));
     }
     private PlayerView previewView;
+    private FrameLayout previewContainer;
     private ExoPlayer player;
     private int generation = 0;
     private volatile boolean starting = false, recording = false;
@@ -241,14 +243,9 @@ public class MainActivity extends Activity {
 
         previewPanel = column(); previewPanel.setBackgroundColor(PANEL); previewPanel.setPadding(dp(4), dp(4), dp(4), dp(8));
         page.addView(previewPanel);
-        previewView = (PlayerView)getLayoutInflater().inflate(R.layout.preview_player, previewPanel, false);
-        previewView.setKeepScreenOn(true);
-        View videoSurface = previewView.getVideoSurfaceView();
-        if (videoSurface instanceof SphericalGLSurfaceView)
-            ((SphericalGLSurfaceView) videoSurface).setUseSensorRotation(false);
         // A touch begun inside the panorama must never scroll its parent ScrollView.
         // Dispatch to Media3 unchanged; do not override the spherical renderer's touch listener.
-        FrameLayout gestureGuard = new FrameLayout(this) {
+        previewContainer = new FrameLayout(this) {
             @Override public boolean dispatchTouchEvent(MotionEvent event) {
                 int action = event.getActionMasked();
                 if (action == MotionEvent.ACTION_DOWN) {
@@ -263,10 +260,11 @@ public class MainActivity extends Activity {
                 return handled;
             }
         };
-        gestureGuard.addView(previewView, new FrameLayout.LayoutParams(-1, -1));
-        previewPanel.addView(gestureGuard, new LinearLayout.LayoutParams(-1, dp(208)));
-        TextView hint = text("Swipe to look around • Pinch to zoom where supported", 12, SUBTLE);
-        previewPanel.addView(hint);
+        previewPanel.addView(previewContainer, new LinearLayout.LayoutParams(-1, dp(208)));
+        setPreviewProjection(true);
+        CheckBox flat = new CheckBox(this);
+        flat.setText("Show original flat image"); flat.setTextColor(WHITE);
+        previewPanel.addView(flat);
         LinearLayout previewActions = new LinearLayout(this); previewActions.setOrientation(LinearLayout.HORIZONTAL);
         previewPanel.addView(previewActions);
         previewToggle = button("Preview ON"); previewActions.addView(previewToggle, new LinearLayout.LayoutParams(0, dp(54), 1));
@@ -276,12 +274,10 @@ public class MainActivity extends Activity {
         Button fullButton = button("⛶ Fullscreen"); previewActions.addView(fullButton, new LinearLayout.LayoutParams(0, dp(54), 1));
         fullButton.setOnClickListener(v -> toggleFullscreen());
         Button resetButton = button("↺ Reset"); previewActions.addView(resetButton, new LinearLayout.LayoutParams(0, dp(54), 1));
-        resetButton.setOnClickListener(v -> {
-            if (player != null || starting) {
-                stopPreview();
-                cameraQueue.execute(() -> runOnUiThread(this::startPreview));
-            }
-            status("Resetting panoramic viewing direction...");
+        resetButton.setOnClickListener(v -> setPreviewProjection(true));
+        flat.setOnCheckedChangeListener((button, checked) -> {
+            setPreviewProjection(!checked);
+            resetButton.setEnabled(!checked);
         });
 
         nonPreviewControls = column(); page.addView(nonPreviewControls);
@@ -322,6 +318,28 @@ public class MainActivity extends Activity {
         gallery.setOnClickListener(v -> { stopPreview(); startActivity(new Intent(this, GalleryActivity.class)); });
         settings.setOnClickListener(v -> { stopPreview(); showSettings(); });
         updateCaptureButton(); showConnection(false);
+    }
+
+    private void setPreviewProjection(boolean spherical) {
+        PlayerView next = spherical
+            ? (PlayerView) getLayoutInflater().inflate(R.layout.preview_player, previewContainer, false)
+            : new PlayerView(this);
+        if (spherical) {
+            ((SphericalGLSurfaceView) next.getVideoSurfaceView()).setUseSensorRotation(false);
+        }
+        next.setUseController(false);
+        next.setKeepScreenOn(true);
+        previewContainer.addView(next, new FrameLayout.LayoutParams(-1, -1));
+        if (activityVisible) next.onResume();
+        // The touch orientation belongs to the surface. Keep decoding the same RTSP session.
+        if (player != null) {
+            PlayerView.switchTargetView(player, previewView, next);
+        }
+        if (previewView != null) {
+            if (activityVisible) previewView.onPause();
+            previewContainer.removeView(previewView);
+        }
+        previewView = next;
     }
     private void updateCaptureButton() {
         if (shutter == null) return;
@@ -384,7 +402,6 @@ public class MainActivity extends Activity {
         if (recording) { status("Stop recording before starting preview"); return; }
         previewWanted = true;
         starting = true; final int id = ++generation;
-        showConnection(true);
         previewToggle.setText("Preview OFF"); status("Activating camera live viewfinder...");
         rtspRetries = 0;
         cameraQueue.execute(() -> {
@@ -394,10 +411,11 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> {
                     if (id != generation || !previewWanted || isFinishing() || isDestroyed()) return;
                     starting = false;
+                    showConnection(true);
                     openRtspPlayer(uri, id);
                 });
             } catch (Exception ex) {
-                runOnUiThread(() -> { if (id == generation) { stopPreview(); status("Preview activation failed: " + ex.getMessage()); } });
+                runOnUiThread(() -> { if (id == generation) stopPreview("Preview activation failed: " + ex.getMessage()); });
             }
         });
     }
@@ -412,7 +430,7 @@ public class MainActivity extends Activity {
             candidate.addListener(new Player.Listener() {
                 @Override public void onPlaybackStateChanged(int state) {
                     if (id != generation || player != candidate) return;
-                    if (state == Player.STATE_READY) { rtspRetries = 0; status("Live panorama connected — swipe to look around"); }
+                    if (state == Player.STATE_READY) { rtspRetries = 0; status("Live preview connected"); }
                     else if (state == Player.STATE_BUFFERING) status("Connecting to camera video stream...");
                 }
                 @Override public void onPlayerError(PlaybackException error) {
@@ -426,8 +444,7 @@ public class MainActivity extends Activity {
                                 openRtspPlayer(uri, id);
                         }, 1000L * attempt);
                     } else {
-                        status("RTSP connection failed: " + error.getErrorCodeName());
-                        stopPreview();
+                        stopPreview("RTSP connection failed: " + error.getErrorCodeName());
                     }
                 }
             });
@@ -435,8 +452,7 @@ public class MainActivity extends Activity {
                 .createMediaSource(MediaItem.fromUri(uri)));
             candidate.prepare(); candidate.play();
         } catch (Exception ex) {
-            status("Preview stream error: " + ex.getMessage());
-            stopPreview();
+            stopPreview("Preview stream error: " + ex.getMessage());
         }
     }
 
@@ -450,12 +466,25 @@ public class MainActivity extends Activity {
         return active;
     }
     private void stopPreview() {
+        stopPreview(null);
+    }
+    private void stopPreview(String failure) {
         previewWanted = false;
-        if (!stopLocalPreview()) return;
-        status("Releasing camera viewfinder...");
+        if (!stopLocalPreview() && failure == null) return;
+        final int id = generation;
+        status(failure == null ? "Releasing camera viewfinder..." : failure);
         cameraQueue.execute(() -> {
-            try { closeIdleSession(); PreviewActivator.stop(); runOnUiThread(() -> status("Preview OFF; camera released")); }
-            catch (Exception ex) { runOnUiThread(() -> status("Viewfinder shutdown error: " + ex.getMessage())); }
+            String message = failure;
+            try {
+                closeIdleSession();
+                PreviewActivator.stop();
+                if (message == null) message = "Preview OFF; camera released";
+            } catch (Exception ex) {
+                String releaseError = "Viewfinder shutdown error: " + ex.getMessage();
+                message = failure == null ? releaseError : failure + "\n" + releaseError;
+            }
+            final String result = message;
+            runOnUiThread(() -> { if (id == generation) status(result); });
         });
     }
     private void toggleFullscreen() {
@@ -463,21 +492,18 @@ public class MainActivity extends Activity {
         nonPreviewControls.setVisibility(fullScreen ? View.GONE : View.VISIBLE);
         for (int i = 0; i < page.getChildCount(); i++) {
             View child = page.getChildAt(i);
-            if (child != previewPanel && child != nonPreviewControls)
+            if (child != previewPanel && child != nonPreviewControls && child != status)
                 child.setVisibility(fullScreen ? View.GONE : View.VISIBLE);
         }
-        View previewContainer = (View) previewView.getParent();
         previewContainer.getLayoutParams().height = fullScreen ?
             Math.max(dp(300), getResources().getDisplayMetrics().heightPixels - dp(140)) : dp(220);
         previewContainer.requestLayout();
         setRequestedOrientation(fullScreen ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
-        status(fullScreen ? "Fullscreen panorama — swipe to look around" : "Normal preview");
     }
     @Override public void onConfigurationChanged(Configuration config) {
         super.onConfigurationChanged(config);
         if (fullScreen && previewView != null) {
-            View previewContainer = (View) previewView.getParent();
             previewContainer.getLayoutParams().height = Math.max(dp(240),
                 getResources().getDisplayMetrics().heightPixels - dp(125));
             previewContainer.requestLayout();
@@ -516,6 +542,9 @@ public class MainActivity extends Activity {
             });
         });
         settings.addView(text("CONNECTION", 13, ACCENT));
+        Button network = button("Camera Wi-Fi / RTSP");
+        settings.addView(network, new LinearLayout.LayoutParams(-1, dp(56)));
+        network.setOnClickListener(v -> startActivity(new Intent(this, CameraNetworkActivity.class)));
         Button wifi = button("Open Android Wi-Fi settings"); settings.addView(wifi, new LinearLayout.LayoutParams(-1, dp(56)));
         wifi.setOnClickListener(v -> startActivity(new Intent(Settings.ACTION_WIFI_SETTINGS)));
         Button copy = button("Copy camera Wi-Fi password"); settings.addView(copy, new LinearLayout.LayoutParams(-1, dp(56)));
@@ -543,6 +572,7 @@ public class MainActivity extends Activity {
     @Override protected void onResume() {
         super.onResume();
         activityVisible = true;
+        previewView.onResume();
         // Refresh on the first idle connection instead of waiting for a timer.
         lastStatusRead = 0;
         ui.removeCallbacks(heartbeat);
@@ -550,6 +580,7 @@ public class MainActivity extends Activity {
     }
     @Override protected void onPause() {
         activityVisible = false;
+        previewView.onPause();
         ui.removeCallbacks(heartbeat);
         cameraQueue.execute(this::closeIdleSession);
         super.onPause();

@@ -21,6 +21,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /** Full-height 360 video player. Media3 renders equirectangular video as touch-controlled panorama. */
+@androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
 public class PanoramaVideoActivity extends Activity {
     private PlayerView view;
     private ExoPlayer player;

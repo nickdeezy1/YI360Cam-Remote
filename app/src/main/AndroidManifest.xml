@@ -2,8 +2,15 @@
     <uses-permission android:name="android.permission.INTERNET"/>
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/>
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" android:maxSdkVersion="30"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
+    <uses-feature android:name="android.hardware.bluetooth_le" android:required="false"/>
     <uses-feature android:glEsVersion="0x00020000" android:required="true"/>
-    <application android:label="YI 360 Remote"
+    <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
@@ -18,6 +25,8 @@
         <activity android:name=".PanoramaVideoActivity" android:exported="false"/>
         <activity android:name=".PanoramaPhotoActivity" android:exported="false"/>
         <activity android:name=".GalleryActivity" android:exported="false"/>
+        <activity android:name=".CameraNetworkActivity" android:exported="false"
+            android:configChanges="orientation|screenSize"/>
         <activity android:name=".MainActivity" android:exported="true"
             android:configChanges="orientation|screenSize">
             <intent-filter>

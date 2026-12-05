@@ -39,8 +39,11 @@ import java.security.MessageDigest;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -53,6 +56,8 @@ public class GalleryActivity extends Activity {
     private final ExecutorService jobs = Executors.newFixedThreadPool(3);
     private final ExecutorService downloads = Executors.newSingleThreadExecutor();
     private final List<String> all = new ArrayList<>();
+    private Map<String, String> cameraThumbnails = Collections.emptyMap();
+    private int scanGeneration;
     private final Set<String> selected = new HashSet<>();
     private final Set<String> requestedThumbnails = new HashSet<>();
     private final List<ThumbRequest> deferredThumbnails = new ArrayList<>();
@@ -134,69 +139,173 @@ public class GalleryActivity extends Activity {
         return list;
     }
     private void discover() {
+        int generation = ++scanGeneration;
         info.setText("Scanning camera DCIM folders...");
         jobs.execute(() -> {
-            Set<String> visited = new HashSet<>(), media = new HashSet<>();
-            ArrayDeque<String> folders = new ArrayDeque<>(); folders.add("http://192.168.42.1/DCIM/");
-            int checked = 0;
+            CameraIndex index = new CameraIndex();
             try {
-                while (!folders.isEmpty() && checked++ < 80) {
-                    String folder = folders.removeFirst();
-                    if (!visited.add(folder)) continue;
-                    for (String link : links(folder)) {
-                        if (link.endsWith("/")) { if (folders.size() < 80) folders.add(link); }
-                        else if (MediaTransfer.isSupported(link)) media.add(link);
-                    }
-                }
-                List<String> found = new ArrayList<>(media); Collections.sort(found, (a, b) -> {
-                    // Sort newer time-encoded filenames first regardless of camera folder.
-                    int byName = MediaTransfer.name(b).compareToIgnoreCase(MediaTransfer.name(a));
-                    return byName != 0 ? byName : b.compareToIgnoreCase(a);
-                });
+                index.scan(() -> displayIndex(index, generation, false));
+                displayIndex(index, generation, true);
+            } catch (IOException ex) {
                 runOnUiThread(() -> {
-                    if (destroyed || deleting) return;
-                    all.clear(); all.addAll(found); selected.retainAll(found);
-                    info.setText("Found " + count(false) + " photos and " + count(true)
-                        + " videos across " + visited.size() + " DCIM folders");
-                    render();
+                    if (!destroyed && !deleting && generation == scanGeneration)
+                        info.setText("Cannot read camera gallery: " + ex.getMessage());
                 });
-            } catch (Exception ex) {
-                runOnUiThread(() -> { if (!destroyed) info.setText("Cannot read camera gallery: " + ex.getMessage()); });
             }
+        });
+    }
+    private void displayIndex(CameraIndex index, int generation, boolean finished) {
+        List<String> found = new ArrayList<>(index.media);
+        Collections.sort(found, (a, b) -> {
+            int byName = MediaTransfer.name(b).compareToIgnoreCase(MediaTransfer.name(a));
+            return byName != 0 ? byName : b.compareToIgnoreCase(a);
+        });
+        Map<String, String> thumbnails = index.matchThumbnails();
+        String details = " across " + index.readFolders + " DCIM folders"
+            + (finished ? index.warning() : " • Scanning…");
+        runOnUiThread(() -> {
+            if (destroyed || deleting || generation != scanGeneration) return;
+            boolean changed = !all.equals(found) || !cameraThumbnails.equals(thumbnails);
+            if (finished) selected.retainAll(found);
+            if (changed) {
+                all.clear(); all.addAll(found);
+                cameraThumbnails = thumbnails;
+            }
+            if (changed || grid.getChildCount() == 0) render(); else updateSelectionStatus();
+            info.setText("Found " + count(false) + " photos and " + count(true) + " videos" + details);
         });
     }
     private int count(boolean videos) {
         int n = 0; for (String file : all) if (MediaTransfer.isVideo(file) == videos) n++;
         return n;
     }
-    private List<String> links(String folder) throws Exception {
-        HttpURLConnection c = (HttpURLConnection)new URL(folder).openConnection();
-        c.setConnectTimeout(5000); c.setReadTimeout(7000);
-        try {
-            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            try (InputStream in = c.getInputStream()) {
-                byte[] buf = new byte[4096]; int n;
-                while ((n = in.read(buf)) != -1 && bytes.size() < 2000000) bytes.write(buf, 0, n);
+
+    static class CameraIndex {
+        static final String ROOT = "http://192.168.42.1/DCIM/";
+        static final int MAX_FOLDERS = 80, MAX_PAGE_BYTES = 2_000_000;
+        final Set<String> media = new HashSet<>();
+        final Set<String> sidecars = new HashSet<>();
+        int readFolders, unreadableFolders;
+        boolean folderLimit, pageLimit;
+
+        void scan(Runnable publish) throws IOException {
+            int published = 0;
+            long lastPublishTime = 0;
+            Set<String> queued = new HashSet<>();
+            ArrayDeque<String> folders = new ArrayDeque<>();
+            queued.add(ROOT); folders.add(ROOT);
+            while (!folders.isEmpty()) {
+                if (Thread.currentThread().isInterrupted()) throw new IOException("Scan interrupted");
+                String folder = folders.removeFirst();
+                List<String> entries;
+                try {
+                    entries = links(folder);
+                } catch (IOException ex) {
+                    if (folder.equals(ROOT)) throw ex;
+                    unreadableFolders++;
+                    continue;
+                }
+                readFolders++;
+                for (String link : entries) {
+                    if (link.endsWith("/")) {
+                        if (queued.contains(link)) continue;
+                        if (queued.size() >= MAX_FOLDERS) { folderLimit = true; continue; }
+                        queued.add(link); folders.addLast(link);
+                    } else if (MediaTransfer.isSupported(link)) {
+                        media.add(link);
+                    } else {
+                        sidecars.add(link);
+                    }
+                }
+                long now = System.nanoTime();
+                if (!folders.isEmpty() && media.size() > published &&
+                    (published == 0 || now - lastPublishTime >= 1_000_000_000L)) {
+                    publish.run();
+                    published = media.size(); lastPublishTime = now;
+                }
             }
+        }
+
+        String warning() {
+            List<String> reasons = new ArrayList<>();
+            if (unreadableFolders > 0) reasons.add(unreadableFolders + " unreadable folder(s)");
+            if (folderLimit) reasons.add(MAX_FOLDERS + "-folder limit reached");
+            if (pageLimit) reasons.add("directory listing truncated");
+            return reasons.isEmpty() ? "" : " • Partial results: " + String.join(", ", reasons);
+        }
+
+        List<String> links(String folder) throws IOException {
+            HttpURLConnection c = (HttpURLConnection)new URL(folder).openConnection();
+            c.setConnectTimeout(5000); c.setReadTimeout(7000);
+            c.setInstanceFollowRedirects(false);
+            try {
+                if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                try (InputStream in = c.getInputStream()) {
+                    byte[] buf = new byte[4096]; int n;
+                    while ((n = in.read(buf)) != -1) {
+                        int remaining = MAX_PAGE_BYTES - bytes.size();
+                        bytes.write(buf, 0, Math.min(n, remaining));
+                        if (n > remaining) { pageLimit = true; break; }
+                    }
+                }
+                return parseLinks(folder, bytes.toString("UTF-8"));
+            } finally { c.disconnect(); }
+        }
+
+        static List<String> parseLinks(String folder, String html) {
             java.util.regex.Matcher matcher = java.util.regex.Pattern.compile("(?i)href\\s*=\\s*[\\\"']([^\\\"']+)[\\\"']")
-                .matcher(bytes.toString("UTF-8"));
-            List<String> list = new ArrayList<>(); URI base = URI.create(folder);
+                .matcher(html);
+            List<String> list = new ArrayList<>();
+            URI base = URI.create(folder);
             while (matcher.find()) {
                 String href = matcher.group(1).replace("&amp;", "&");
-                if (href.startsWith("#") || href.startsWith("?") || href.startsWith("javascript:")) continue;
+                if (href.startsWith("#") || href.startsWith("?")) continue;
                 try {
                     URI uri = base.resolve(href);
+                    String path = uri.getPath();
                     if (!"http".equalsIgnoreCase(uri.getScheme()) || !"192.168.42.1".equals(uri.getHost()) ||
-                        uri.getPath() == null || !uri.getPath().startsWith("/DCIM/") ||
-                        uri.getPath().equals(base.getPath())) continue;
+                        (uri.getPort() != -1 && uri.getPort() != 80) || uri.getRawUserInfo() != null ||
+                        uri.getRawFragment() != null || path == null || !path.startsWith("/DCIM/") ||
+                        path.contains("/../") || path.equals(base.getPath())) continue;
                     String candidate = uri.toString();
-                    if (candidate.endsWith("/") || MediaTransfer.isSupported(candidate)) list.add(candidate);
-                } catch (Exception ignored) {}
+                    if (MediaTransfer.isSupported(candidate) || path.toLowerCase(Locale.ROOT).endsWith("_thm.thm")) {
+                        list.add(candidate);
+                    } else if (uri.getRawQuery() == null) {
+                        if (path.endsWith("/")) list.add(candidate);
+                        else if (path.substring(path.lastIndexOf('/') + 1).matches("[0-9]{3}[A-Za-z0-9_]{5}"))
+                            list.add(candidate + "/");
+                    }
+                } catch (IllegalArgumentException ignored) {}
             }
             return list;
-        } finally { c.disconnect(); }
+        }
+
+        Map<String, String> matchThumbnails() {
+            Map<String, String> mediaByStem = new HashMap<>();
+            for (String url : media) {
+                String key = fileStem(url);
+                if (mediaByStem.containsKey(key)) mediaByStem.put(key, null);
+                else mediaByStem.put(key, url);
+            }
+            Map<String, String> thumbnails = new HashMap<>();
+            for (String url : sidecars) {
+                String stem = fileStem(url);
+                String mediaUrl = mediaByStem.get(stem.substring(0, stem.length() - "_thm".length()));
+                if (mediaUrl == null) continue;
+                if (thumbnails.containsKey(mediaUrl)) thumbnails.put(mediaUrl, null);
+                else thumbnails.put(mediaUrl, url);
+            }
+            return thumbnails;
+        }
+
+        private static String fileStem(String url) {
+            String path = URI.create(url).getPath();
+            int slash = path.lastIndexOf('/') + 1;
+            return path.substring(0, slash) + path.substring(slash, path.lastIndexOf('.')).toLowerCase(Locale.ROOT);
+        }
     }
+
     private void render() {
         grid.removeAllViews(); requestedThumbnails.clear(); deferredThumbnails.clear();
         updateSelectionStatus();
@@ -228,7 +337,8 @@ public class GalleryActivity extends Activity {
         });
         Button save = button("↓ Save"); tile.addView(save);
         save.setOnClickListener(v -> downloadList(Collections.singletonList(url)));
-        Bitmap cached = readCachedThumbnail(url);
+        String sidecar = cameraThumbnails.get(url);
+        Bitmap cached = readCachedThumbnail(sidecar != null ? sidecar : url);
         if (cached != null) image.setImageBitmap(cached);
         else deferredThumbnails.add(new ThumbRequest(url, frame, image, overlay));
     }
@@ -263,23 +373,24 @@ public class GalleryActivity extends Activity {
     }
     private void requestThumbnail(String url, ImageView image, TextView overlay) {
         if (!requestedThumbnails.add(url)) return;
+        String sidecar = cameraThumbnails.get(url);
         jobs.execute(() -> {
             Bitmap thumb = null;
+            if (sidecar != null) {
+                try { thumb = decodeThumbnail(sidecar, 1); } catch (IOException | RuntimeException ignored) {}
+            }
             try {
-                if (MediaTransfer.isVideo(url)) {
+                if (thumb == null && MediaTransfer.isVideo(url)) {
                     MediaMetadataRetriever retriever = new MediaMetadataRetriever();
                     try {
-                        retriever.setDataSource(url, new java.util.HashMap<String,String>());
-                        thumb = retriever.getScaledFrameAtTime(1000000L,
-                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMB_WIDTH, THUMB_HEIGHT);
+                        retriever.setDataSource(url, new HashMap<String,String>());
+                        if (Build.VERSION.SDK_INT >= 27)
+                            thumb = retriever.getScaledFrameAtTime(1000000L,
+                                MediaMetadataRetriever.OPTION_CLOSEST_SYNC, THUMB_WIDTH, THUMB_HEIGHT);
+                        else thumb = retriever.getFrameAtTime(1000000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
                     } finally { retriever.release(); }
-                } else {
-                    HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
-                    c.setConnectTimeout(3500); c.setReadTimeout(10000);
-                    try (InputStream in = c.getInputStream()) {
-                        BitmapFactory.Options opts = new BitmapFactory.Options(); opts.inSampleSize = 24;
-                        thumb = BitmapFactory.decodeStream(in,null,opts);
-                    } finally { c.disconnect(); }
+                } else if (thumb == null) {
+                    thumb = decodeThumbnail(url, 24);
                 }
                 if (thumb != null) {
                     float scale = Math.min(THUMB_WIDTH/(float)thumb.getWidth(), THUMB_HEIGHT/(float)thumb.getHeight());
@@ -288,7 +399,7 @@ public class GalleryActivity extends Activity {
                             Math.max(1,Math.round(thumb.getHeight()*scale)), true);
                         if (small != thumb) { thumb.recycle(); thumb = small; }
                     }
-                    try (FileOutputStream out = new FileOutputStream(thumbFile(url))) {
+                    try (FileOutputStream out = new FileOutputStream(thumbFile(sidecar != null ? sidecar : url))) {
                         thumb.compress(Bitmap.CompressFormat.JPEG,70,out);
                     }
                 }
@@ -300,6 +411,17 @@ public class GalleryActivity extends Activity {
                 else if (MediaTransfer.isVideo(url)) overlay.setText("▶ 360 VIDEO");
             });
         });
+    }
+    private static Bitmap decodeThumbnail(String url, int sampleSize) throws IOException {
+        HttpURLConnection c = (HttpURLConnection)new URL(url).openConnection();
+        c.setConnectTimeout(3500); c.setReadTimeout(10000); c.setInstanceFollowRedirects(false);
+        try {
+            if (c.getResponseCode() != 200) throw new IOException("HTTP " + c.getResponseCode());
+            try (InputStream in = c.getInputStream()) {
+                BitmapFactory.Options opts = new BitmapFactory.Options(); opts.inSampleSize = sampleSize;
+                return BitmapFactory.decodeStream(in, null, opts);
+            }
+        } finally { c.disconnect(); }
     }
     private void confirmDelete() {
         if (deleting || selected.isEmpty()) return;
@@ -321,6 +443,7 @@ public class GalleryActivity extends Activity {
     }
     private void deleteSelected(List<String> targets) {
         if (deleting) return;
+        ++scanGeneration;
         deleting = true;
         updateSelectionStatus();
         progress.setText("Deleting " + targets.size() + " file(s) from camera...");
@@ -353,6 +476,7 @@ public class GalleryActivity extends Activity {
             runOnUiThread(() -> {
                 if (destroyed) return;
                 deleting = false;
+                info.setText("Showing " + count(false) + " photos and " + count(true) + " videos • Refresh to scan the card");
                 render();
                 progress.setText("SD delete complete • " + success + " confirmed");
                 new AlertDialog.Builder(this)

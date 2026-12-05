@@ -7,9 +7,11 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.URI;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import javax.net.SocketFactory;
 
 /** Enables the camera's RTSP viewfinder in standby via its JSON TCP control API. */
 public final class PreviewActivator {
@@ -17,8 +19,12 @@ public final class PreviewActivator {
     private static final String HOST = "192.168.42.1";
 
     public static String enable() throws Exception {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(HOST, 7878), 6000);
+        return enable(HOST, SocketFactory.getDefault(), () -> {});
+    }
+
+    static String enable(String host, SocketFactory sockets, LanRtspSession.BeforeStart beforeStart) throws Exception {
+        try (Socket socket = sockets.createSocket()) {
+            socket.connect(new InetSocketAddress(host, 7878), 6000);
             socket.setSoTimeout(10000);
             InputStream input = socket.getInputStream();
             OutputStream output = socket.getOutputStream();
@@ -32,23 +38,45 @@ public final class PreviewActivator {
                 throw new IOException("Camera authentication rejected: " + auth);
             }
             int token = auth.getInt("param");
-            String url = auth.optString("rtsp", "rtsp://192.168.42.1/live");
-            if (!url.startsWith("rtsp://192.168.42.1") &&
-                !url.startsWith("rtsp://root@192.168.42.1")) {
-                throw new IOException("Unexpected stream host: " + url);
-            }
+            String url = streamUrl(host, auth.optString("rtsp"));
 
             JSONObject enable = new JSONObject();
             enable.put("msg_id", 259);
             enable.put("token", token);
             enable.put("param", "none_force");
+            beforeStart.run();
             send(output, enable);
             JSONObject answer = readJson(input, 259);
-            if (answer.optInt("rval", -1) != 0) {
-                throw new IOException("Camera refused preview: " + answer);
-            }
+            int result = answer.getInt("rval");
+            if (result != 0) throw new StartRejected(result);
             return url;
         }
+    }
+
+    static final class StartRejected extends IOException {
+        StartRejected(int result) {
+            super("Camera refused preview (" + result + ")");
+        }
+    }
+
+    static String streamUrl(String host, String advertised) throws IOException {
+        if (advertised.isEmpty()) return "rtsp://" + host + "/live";
+        try {
+            URI uri = URI.create(advertised);
+            if ("rtsp".equals(uri.getScheme())) {
+                if (host.equals(uri.getHost())) return uri.toASCIIString();
+                // The firmware may still advertise its direct Wi-Fi address in station mode.
+                if (HOST.equals(uri.getHost())) {
+                    int hostOffset = "rtsp://".length();
+                    if (uri.getRawUserInfo() != null) hostOffset += uri.getRawUserInfo().length() + 1;
+                    return URI.create(advertised.substring(0, hostOffset) + host
+                        + advertised.substring(hostOffset + HOST.length())).toASCIIString();
+                }
+            }
+        } catch (IllegalArgumentException ignored) {
+            // Report malformed and unexpected addresses without echoing credentials.
+        }
+        throw new IOException("Camera returned an unexpected RTSP address");
     }
 
     /** Read-only authenticated idle heartbeat. Does not start the viewfinder.
@@ -279,8 +307,12 @@ public final class PreviewActivator {
 
     /** Camera-side cleanup: 260 stops the viewfinder; 258 releases the control session. */
     public static void stop() throws Exception {
-        try (Socket socket = new Socket()) {
-            socket.connect(new InetSocketAddress(HOST, 7878), 6000);
+        stop(HOST, SocketFactory.getDefault());
+    }
+
+    static void stop(String host, SocketFactory sockets) throws Exception {
+        try (Socket socket = sockets.createSocket()) {
+            socket.connect(new InetSocketAddress(host, 7878), 6000);
             socket.setSoTimeout(10000);
             InputStream input = socket.getInputStream();
             OutputStream output = socket.getOutputStream();
